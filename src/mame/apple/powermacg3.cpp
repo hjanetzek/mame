@@ -204,7 +204,7 @@ void pwrmacg3_state::pwrmacg3(machine_config &config)
 {
 	PPC750(config, m_maincpu, 233'000'000);
 	m_maincpu->set_bus_frequency(66'820'000);
-	m_maincpu->set_tb_divisor(14);
+	m_maincpu->set_tb_divisor(4);
 	m_maincpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS | PPCDRC_MACOS_CACHE_HACK);
 	m_maincpu->set_addrmap(AS_PROGRAM, &pwrmacg3_state::pwrmacg3_map);
 
@@ -235,7 +235,7 @@ void pwrmacg3_state::pwrmacg3(machine_config &config)
 	m_cuda->via_data_callback().set(heathrow, FUNC(heathrow_device::cb2_w));
 	m_adbbus->out_adb_callback().set(m_cuda, FUNC(cuda_device::set_adb_line));
 	m_adbbus->out_poweron_callback().set(m_cuda, FUNC(cuda_device::set_adb_power));
-	config.set_perfect_quantum(m_maincpu);
+	m_cuda->set_quantum_boost(true);
 
 	heathrow.irq_callback().set(FUNC(pwrmacg3_state::irq_w));
 	heathrow.pb3_callback().set(m_cuda, FUNC(cuda_device::get_treq));
@@ -305,11 +305,12 @@ void pwrmacg3_state::pwrmacg3(machine_config &config)
 	m_cuda->iic_sda_callback().append(m_tda7433, FUNC(tda7433_device::sda_write));
 	m_tda7433->sda_callback().set(sda_merger, FUNC(input_merger_device::in_w<4>));
 
+	// TDA7433 channels are: 0 = left front, 2 = right front, 1 = left rear, 3 = right rear.
 	SPEAKER(config, "speaker", 2).front();
-	screamer.add_route(0, m_tda7433, 1.0, 0);
-	screamer.add_route(1, m_tda7433, 1.0, 1);
-	m_tda7433->add_route(0, "speaker", 1.0, 0);
-	m_tda7433->add_route(1, "speaker", 1.0, 1);
+	screamer.add_route(0, m_tda7433, 1.0, 0); // left -> TDA LF
+	screamer.add_route(1, m_tda7433, 1.0, 2); // right -> TDA RF
+	m_tda7433->add_route(0, "speaker", 1.0, 0); // TDA LF -> left speaker
+	m_tda7433->add_route(2, "speaker", 1.0, 1); // TDA RF -> right speaker
 }
 
 /*

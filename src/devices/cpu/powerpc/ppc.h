@@ -20,7 +20,9 @@
 #include "divtlb.h"
 
 #include <algorithm>
+#include <memory>
 #include <unordered_map>
+#include <vector>
 
 
 /***************************************************************************
@@ -161,7 +163,17 @@ enum
 	PPC_SR12,
 	PPC_SR13,
 	PPC_SR14,
-	PPC_SR15
+	PPC_SR15,
+
+	// Gekko
+	PPC_HID2,
+	PPC_WPAR,
+	PPC_DMAU,
+	PPC_DMAL,
+	PPC_GQR0, PPC_GQR1, PPC_GQR2, PPC_GQR3,
+	PPC_GQR4, PPC_GQR5, PPC_GQR6, PPC_GQR7,
+	PPC_PS1_0,
+	PPC_PS1_31 = PPC_PS1_0 + 31
 };
 
 // compiler-specific options
@@ -172,6 +184,8 @@ enum
 #define PPCDRC_STRICT_601_SELF_MODIFY 0x0010        // check for self-modifying code on 601 in the write handler (fairly large performance impact & does not work with RAM bypass)
 #define PPCDRC_MACOS_CACHE_HACK       0x0020        // HACK for Mac OS relying on data cache behavior; see ppccom_dcbz_check() for details
 #define PPCDRC_BUS_RETRY              0x0040        // honor cpu_device::retry_access() on aligned I/O instructions
+#define PPCDRC_BUS_ERROR              0x0080        // take a machine check exception when an access calls bus_error()
+#define PPCDRC_ICACHE_HACK            0x0100        // HACK for code that overwrites itself and keeps running from the instruction cache: no code verification while HID0[ICE] is set
 
 // common sets of options
 #define PPCDRC_COMPATIBLE_OPTIONS   (PPCDRC_STRICT_VERIFY | PPCDRC_FLUSH_PC | PPCDRC_ACCURATE_SINGLES)
@@ -209,6 +223,7 @@ protected:
 		PPC_MODEL_740P              = 0x00080202,   // "Conan Doyle", version 1.2
 		PPC_MODEL_750P              = PPC_MODEL_740P,
 		PPC_MODEL_755               = 0x00083203,   // "Goldfinger", version 2.3
+		PPC_MODEL_GEKKO             = 0x00083214,   // Gekko 2.4e
 		PPC_MODEL_7400              = 0x000c0209,   // "Max", version 2.9
 		PPC_MODEL_7410              = 0x800c1104,   // "Nitro", version 3.4
 		PPC_MODEL_7450              = 0x80000201,   // "Vger", version 2.1
@@ -240,8 +255,11 @@ public:
 
 	void set_drc_cache_size(size_t bytes) { m_drcuml.set_cache_size(bytes); }
 	void ppcdrc_set_options(uint32_t options);
+	void bus_error() noexcept { m_bus_error = true; }
 	void ppcdrc_add_fastram(offs_t start, offs_t end, uint8_t readonly, void *base);
 	void ppcdrc_add_hotspot(offs_t pc, uint32_t opcode, uint32_t cycles);
+
+	virtual void signal_external_write(offs_t physical_address, u32 length) override;
 
 	virtual TIMER_CALLBACK_MEMBER(decrementer_int_callback);
 	TIMER_CALLBACK_MEMBER(ppc4xx_buffered_dma_callback);
@@ -291,6 +309,7 @@ protected:
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
 	virtual void device_stop() override ATTR_COLD;
+	virtual void device_post_load() override ATTR_COLD;
 
 	// device_execute_interface overrides
 	virtual uint32_t execute_min_cycles() const noexcept override { return 1; }
@@ -346,6 +365,7 @@ protected:
 		uint32_t pc;
 		uint32_t r[32];
 		double f[32];
+		double ps1[32];                      // Gekko paired singles use f as PS0, this is PS1
 		uint32_t cr[8];
 		uint32_t fpscr;
 		uint32_t msr;
@@ -574,6 +594,7 @@ protected:
 	write32sm_delegate m_dcr_write_func;
 
 	write32sm_delegate m_dcstore_cb;
+	devcb_write32 m_wpar_cb;
 
 	read32_delegate::array<4> m_ext_dma_read_cb;
 	write32sm_delegate::array<4> m_ext_dma_write_cb;
@@ -625,6 +646,13 @@ protected:
 	std::vector<uint8_t>  m_codepage_bits;              // 1 bit for each 4K page
 	uint32_t              m_codewrite_skip_page = ~uint32_t(0);   // 601 write-watch: page to leave unmarked for one recompile
 
+	// For signal_external_write(): which physical pages have compiled code, and the
+	// logical pages of the blocks compiled from them.  Only tracked once another
+	// bus master has reported a write.
+	bool                  m_track_physical_code;
+	std::vector<uint8_t>  m_physpage_bits;              // 1 bit for each 4K page
+	std::unordered_map<uint32_t, std::vector<uint32_t>> m_physpage_logical;
+
 	// Code reuse cache.  The PCI PowerMac 68K DRC frequently regenerates the exact
 	// same code at the exact same address, so keep a cache of translations.  Entries
 	// record the physical address and a signature over every word of the sequence, and
@@ -656,7 +684,44 @@ protected:
 	// is cleared at the end of code_compile_block, so this applies to one recompile.
 	void note_code_page(uint32_t page) { if (page != m_codewrite_skip_page) { m_codepage_bits[page >> 3] |= 1 << (page & 7); m_core->m_codepage_any = 1; } }
 	bool code_page_has_code(offs_t addr) const { uint32_t const page = (addr >> 12) & 0xfffff; return BIT(m_codepage_bits[page >> 3], page & 7); }
+	void invalidate_code_page(uint32_t page);
 	bool invalidate_code_range(offs_t start, offs_t end);
+	void note_physical_code(const opcode_desc *desclist);
+	void note_sequence_pages(const opcode_desc *first, const opcode_desc *last);
+	void compile_time_tlb_fill(offs_t pc);
+	void tlb_fill_translated(offs_t pc, offs_t address, int intent);
+
+	// Instruction cache flash invalidate (HID0[ICFI], every OEA part except the
+	// 601): code can be replaced by writers the DRC never sees (DMA, another
+	// CPU), and software then invalidates the whole icache instead of issuing
+	// icbi.  Keep a copy of every physical page code was compiled from, with the
+	// effective pages the code was compiled at, so an ICFI only discards code
+	// from pages whose bytes changed, rather than flushing the entire cache each
+	// time.  A page that can't be read directly is always discarded.  Snapshots are
+	// per physical page, so code compiled under an earlier mapping of an
+	// effective page stays covered after the page is remapped.  If a page's
+	// memory no longer matches its snapshot when more code is compiled from it,
+	// the page holds blocks from two versions of its bytes, so the snapshot is
+	// marked dirty and the next ICFI discards the page regardless.  Snapshots
+	// stay across icbi and other invalidations; only an ICFI that discards the
+	// page or a full cache flush removes them.  Each snapshot is keyed by its
+	// physical page number, which gives its address.
+	struct code_page_snapshot
+	{
+		bool dirty = false;                 // code was compiled from bytes that differ from these
+		std::unique_ptr<uint8_t []> bytes;  // the page's host memory contents
+		std::vector<uint32_t> logical;      // effective pages code was compiled from this page at
+	};
+	std::unordered_map<uint32_t, code_page_snapshot> m_code_snapshots;    // keyed by physical page number
+	bool has_icache_flash_invalidate() const;
+	bool has_thermal_assist() const;
+	bool is_750_class() const;
+	uint32_t get_thrm(uint32_t spr) const;
+	const uint8_t *code_page_memory(offs_t physbase) const;
+	bool code_snapshot_matches(uint32_t physpage, const code_page_snapshot &snap) const;
+	void snapshot_code_page(uint32_t page, offs_t physbase);
+	void snapshot_sequence_pages(const opcode_desc *first, const opcode_desc *last);
+	bool icache_flash_invalidate();
 
 	// reservation granularity
 	uint32_t m_reservation_mask;
@@ -670,6 +735,8 @@ protected:
 	uml::code_handle *   m_nocode;                     // nocode exception handler
 	uml::code_handle *   m_out_of_cycles;              // out of cycles exception handler
 	uml::code_handle *   m_bus_retry;                  // unwind an I/O instruction the bus asked us to redo
+	bool                 m_bus_error = false;          // the bus ended the current access with an error
+	bool                 m_checkstop = false;
 	uml::code_handle *   m_tlb_mismatch;               // tlb mismatch handler
 	uml::code_handle *   m_swap_tgpr;                  // swap TGPR handler
 	uml::code_handle *   m_lsw[8][32];                 // lsw entries
@@ -688,6 +755,7 @@ protected:
 	uml::code_handle *   m_write32align[8];            // write word aligned
 	uml::code_handle *   m_write32mask[8];             // write word
 	uml::code_handle *   m_write32reserve[8];          // write word reserved
+	uml::code_handle *   m_psq[8][2][2];               // Gekko fallback by mode, load/store and lane
 	uml::code_handle *   m_read64[8];                  // read double
 	uml::code_handle *   m_read64mask[8];              // read double
 	uml::code_handle *   m_write64[8];                 // write double
@@ -695,6 +763,7 @@ protected:
 	uml::code_handle *   m_exception[EXCEPTION_COUNT]; // array of exception handlers
 	uml::code_handle *   m_exception_norecover[EXCEPTION_COUNT];   // array of exception handlers
 	uml::code_handle *   m_fpscr_finish;
+	uml::code_handle *   m_fp_add, *m_fp_sub, *m_fp_mul, *m_fp_madd;
 	uml::code_handle *   m_code_write_reset;           // 601: recompile after a write to compiled code
 
 	// fast RAM
@@ -724,11 +793,14 @@ protected:
 	uint64_t m_debugger_temp;
 
 	/* internal compiler state */
+	enum class fp_check : u8 { NONE, FPU, PSE, LSQE };
 	struct compiler_state
 	{
 		uint32_t            cycles;                     // accumulated cycles
 		uint8_t             checkints;                  // need to check interrupts before next instruction
 		uint8_t             checksoftints;              // need to check software interrupts before next instruction
+		bool                checkbuserror;              // take a machine check if the current instruction's access bus-errored
+		fp_check            checked;                    // enables checked in this run of FP instructions
 		uml::code_label     labelnum;                   // index for local labels
 	};
 
@@ -772,22 +844,29 @@ protected:
 	void static_generate_memory_accessor(int mode, int size, bool iswrite, bool ismasked, bool isreserve, const char *name, uml::code_handle *&handleptr, uml::code_handle *masked);
 	void static_generate_swap_tgpr();
 	void static_generate_memory_handlers();
+	void static_generate_psq(int mode, bool load, u32 lane);
 	void static_generate_lsw_entries(int mode);
 	void static_generate_stsw_entries(int mode);
 	void static_generate_fpscr_finish();
+	void static_generate_fp_arithmetic();
 	void generate_set_fmod(drcuml_block &block);
 	void generate_update_mode(drcuml_block &block);
 	void generate_update_cycles(drcuml_block &block, compiler_state *compiler, uml::parameter param, bool allow_exception);
+	void generate_bus_error_check(drcuml_block &block, compiler_state *compiler, uml::parameter param);
 	void generate_recompile_if(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc, uml::parameter flag, int exitcode);
 	void generate_translation_check(drcuml_block &block, compiler_state *compiler, const opcode_desc *seqhead, uint8_t mode);
 	void generate_checksum_block(drcuml_block &block, compiler_state *compiler, const opcode_desc *seqhead, const opcode_desc *seqlast);
 	void generate_sequence_instruction(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
 	void generate_compute_flags(drcuml_block &block, const opcode_desc *desc, int updatecr, uint32_t xermask, int invertcarry);
 	void generate_shift_flags(drcuml_block &block, const opcode_desc *desc, uint32_t op);
+	void generate_fp_compare(drcuml_block &block, compiler_state *compiler, u32 op, uml::parameter a, uml::parameter b);
+	bool generate_fp_arithmetic(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
 	void generate_fp_flags(drcuml_block &block, const opcode_desc *desc);
 	void generate_branch(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc, int source, uint8_t link);
 	void generate_branch_bo(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc, uint32_t bo, uint32_t bi, int source, int link);
 	bool generate_opcode(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
+	void generate_psq(drcuml_block &block, compiler_state *compiler, u32 op);
+	bool generate_instruction_04(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
 	bool generate_instruction_13(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
 	bool generate_instruction_1f(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
 	bool generate_instruction_3b(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
@@ -870,6 +949,14 @@ public:
 	ppc750_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
 };
 
+class ppcgekko_device : public ppc_device
+{
+public:
+	ppcgekko_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
+
+	auto wpar_callback() { return m_wpar_cb.bind(); }
+};
+
 class ppc4xx_device : public ppc_device
 {
 public:
@@ -925,5 +1012,6 @@ DECLARE_DEVICE_TYPE(PPC403GCX, ppc403gcx_device)
 DECLARE_DEVICE_TYPE(PPC405GP,  ppc405gp_device)
 DECLARE_DEVICE_TYPE(PPC740,    ppc740_device)
 DECLARE_DEVICE_TYPE(PPC750,    ppc750_device)
+DECLARE_DEVICE_TYPE(PPCGEKKO,  ppcgekko_device)
 
 #endif  // MAME_CPU_POWERPC_PPC_H

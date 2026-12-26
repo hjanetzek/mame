@@ -139,7 +139,7 @@ public:
 	virtual void seek_phase_w(int phases);
 	void stp_w(int state);
 	void dir_w(int state) { m_dir = state; }
-	void ss_w(int state) { m_actual_ss = state; if (m_sides > 1) m_ss = state; }
+	void ss_w(int state);
 	void inuse_w(int state) { }
 	void dskchg_w(int state) { if (m_dskchg_writable) m_dskchg = state; }
 	void ds_w(int state) { m_ds = state; check_led(); }
@@ -236,13 +236,14 @@ protected:
 	int m_cyl, m_subcyl;
 	/* Current floppy zone cache */
 	attotime m_cache_start_time, m_cache_end_time, m_cache_weak_start;
-	attotime m_amplifier_freakout_time;
+	attotime m_amplifier_freakout_time, m_amplifier_freakout_delay;
 	int m_cache_index;
 	u32 m_cache_entry;
 	u32 m_cache_weak_id;
 	bool m_cache_weak;
 
 	bool m_image_dirty, m_track_dirty;
+	// TODO: the pending write state below isn't saved, so a state saved during a write won't resume it
 	bool m_writing;
 	int m_write_cyl, m_write_ss, m_write_subcyl;
 	attotime m_write_start_time;
@@ -284,6 +285,7 @@ protected:
 	void cache_fill_index(const std::vector<uint32_t> &buf, int &index, attotime &base);
 	void cache_fill(const attotime &when);
 	void cache_weakness_setup();
+	virtual attotime weak_transition(const attotime &from_when) const;
 
 	// Sound support
 	bool m_make_sound;
@@ -344,6 +346,19 @@ DECLARE_FLOPPY_IMAGE_DEVICE(TEAC_FD_55G,         teac_fd_55g,         "floppy_5_
 DECLARE_FLOPPY_IMAGE_DEVICE(ALPS_3255190X,       alps_3255190x,       "floppy_5_25")
 DECLARE_FLOPPY_IMAGE_DEVICE(IBM_6360,            ibm_6360,            "floppy_8")
 DECLARE_FLOPPY_IMAGE_DEVICE(FLOPPY_TWIGGY,       floppy_twiggy,       "floppy_twiggy")
+
+// Apple 5.25" drives, with an MC3470 read amplifier or equivalent on the analog board
+class floppy_525_apple : public floppy_image_device {
+public:
+	floppy_525_apple(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
+	virtual ~floppy_525_apple() = default;
+	virtual const char *image_interface() const noexcept override { return "floppy_5_25"; }
+protected:
+	virtual void setup_characteristics() override;
+	virtual attotime weak_transition(const attotime &from_when) const override;
+};
+
+DECLARE_DEVICE_TYPE(FLOPPY_525_APPLE, floppy_525_apple)
 
 class mac_floppy_device : public floppy_image_device {
 public:

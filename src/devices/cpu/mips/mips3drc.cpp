@@ -2961,12 +2961,8 @@ bool mips3_device::generate_set_cop0_reg(drcuml_block &block, compiler_state &co
 
 		case COP0_Status:
 			generate_update_cycles(block, compiler, desc->pc, !in_delay_slot);  // <subtract cycles>
-			UML_MOV(block, I1, CPR032(COP0_Status));                            // mov     i1,[Status]
 			UML_MOV(block, CPR032(COP0_Status), I0);                            // mov     [Status],i0
 			generate_update_mode(block);                                        // <update mode>
-			UML_XOR(block, I0, I0, I1);                                         // xor     i0,i0,i1
-			UML_TEST(block, I0, 0x8000);                                        // test    i0,0x8000
-			UML_CALLCc(block, COND_NZ, cfunc_mips3com_update_cycle_counting, this);      // callc   mips3com_update_cycle_counting,mips.core,NZ
 			compiler.checkints = true;
 			if (!in_delay_slot)
 				generate_update_cycles(block, compiler, desc->pc + 4, true);
@@ -2985,8 +2981,7 @@ bool mips3_device::generate_set_cop0_reg(drcuml_block &block, compiler_state &co
 			UML_DADD(block, I0, I0, I0);                                        // dadd    i0,i0,i0
 			UML_DSUB(block, mem(&m_core->count_zero_time), mem(&m_core->numcycles), I0);
 																				// dsub    [count_zero_time],[m_numcycles],i0
-			// a Count write moves the next compare as well
-			UML_MOV(block, mem(&m_core->compare_armed), 1);                     // mov     [compare_armed],1
+			// a Count write re-times a pending compare, but only a Compare write starts one
 			UML_CALLC(block, cfunc_mips3com_update_cycle_counting, this);       // callc   mips3com_update_cycle_counting,mips.core
 			compiler.cycles++;
 			return true;
